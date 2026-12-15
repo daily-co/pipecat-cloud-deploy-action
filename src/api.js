@@ -26,11 +26,12 @@ class PipecatCloudAPI {
   /**
    * Parse a JSON response body, handling errors gracefully.
    * @param {import("@actions/http-client").HttpClientResponse} response
+   * @param {string} [body] - The body, when already read
    * @returns {{ statusCode: number, result: object }}
    */
-  async _parseResponse(response) {
+  async _parseResponse(response, body) {
     const statusCode = response.message.statusCode;
-    const body = await response.readBody();
+    body ??= await response.readBody();
     let result;
 
     try {
@@ -201,7 +202,13 @@ class PipecatCloudAPI {
     try {
       core.debug(`POST ${url}`);
       response = await client.post(url, JSON.stringify(payload));
-      ({ statusCode, result } = await this._parseResponse(response));
+      // Once an error's status is in, it decides; the body only adds a message.
+      // So a body cut short, or cut off at the deadline, still ends in an
+      // error with the status.
+      const { statusCode: status } = response.message;
+      const errorBody =
+        status < 200 || status >= 300 ? await readAvailableBody(response.message, signal) : undefined;
+      ({ statusCode, result } = await this._parseResponse(response, errorBody));
     } finally {
       signal?.removeEventListener("abort", abort);
       client.dispose();
@@ -369,6 +376,29 @@ class PipecatCloudAPI {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Read a response body until it ends, the connection drops, or `signal`
+ * aborts, and resolve with as much of it as arrived.
+ * @param {import("http").IncomingMessage} message
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<string>}
+ */
+function readAvailableBody(message, signal) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    const done = () => {
+      signal?.removeEventListener("abort", done);
+      resolve(Buffer.concat(chunks).toString());
+    };
+    message.on("data", (chunk) => chunks.push(chunk));
+    message.on("end", done);
+    message.on("error", done);
+    message.on("close", done);
+    if (signal?.aborted) done();
+    else signal?.addEventListener("abort", done, { once: true });
+  });
 }
 
 /**

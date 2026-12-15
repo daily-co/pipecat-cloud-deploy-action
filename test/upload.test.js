@@ -17,11 +17,13 @@ import {
   backoffDelay,
   describeUploadFailure,
   parseErrorCode,
+  parseRetryAfter,
   ADVICE,
   UploadStallError,
   UploadConnectionError,
   UploadHttpError,
 } from "../src/upload.js";
+import { PipecatCloudAPI } from "../src/api.js";
 
 // Large enough to fill the kernel socket buffers on both ends of a loopback
 // connection, so a server that stops reading blocks the sender.
@@ -87,6 +89,8 @@ function testCertificate() {
  *   ok          read the body, answer 204
  *   error/<n>/<Code>  read the body, answer status n with an XML error
  *   html-502    read the body, answer 502 with a non-XML body
+ *   error-cut   read the body, answer 403, close part way through its body
+ *   error-stall read the body, answer 403, stop part way through its body
  *   no-read     never read the body, never answer
  *   no-answer   read the body, never answer
  *   reset       read some of the body, then drop the connection
@@ -116,6 +120,12 @@ async function startStorage(t, { bytesPerMs = 64 * 1024, tls } = {}) {
       );
     } else if (behavior === "html-502") {
       readAll(() => res.writeHead(502, { "Content-Type": "text/html" }).end("<html>Bad Gateway</html>"));
+    } else if (behavior === "error-cut" || behavior === "error-stall") {
+      readAll(() => {
+        res.writeHead(403, { "Content-Type": "application/xml", "Content-Length": "1000" });
+        res.write("<Error><Code>Acc");
+        if (behavior === "error-cut") req.socket.end();
+      });
     } else if (behavior === "no-read") {
       req.pause();
     } else if (behavior === "no-answer") {
@@ -156,6 +166,27 @@ async function startSilentServer(t) {
     return new Promise((resolve) => server.close(resolve));
   });
   return { port: server.address().port };
+}
+
+/**
+ * An API that answers every upload URL request with `status` and the start of
+ * a JSON error body, then closes the connection (`cut`) or sends nothing more.
+ */
+async function startPartialApi(t, status, { cut }) {
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(status, { "Content-Type": "application/json", "Content-Length": "1000" });
+      res.write('{"error":"');
+      if (cut) req.socket.end();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  return `http://127.0.0.1:${server.address().port}`;
 }
 
 /** A port on 127.0.0.1 that nothing listens on. */
@@ -318,6 +349,23 @@ describe("uploadToS3", () => {
     assert.equal(error.status, 403);
     assert.equal(error.code, "AccessDenied");
   });
+
+  for (const [behavior, how] of [
+    ["error-cut", "is cut short"],
+    ["error-stall", "stops"],
+  ]) {
+    it(`keeps the status of an error response whose body ${how}`, async (t) => {
+      const storage = await startStorage(t);
+
+      const error = await uploadToS3(SMALL, `${storage.url}/${behavior}`, {}, { stallTimeoutMs: 500 }).catch(
+        (e) => e
+      );
+
+      assert.ok(error instanceof UploadHttpError, String(error));
+      assert.equal(error.message, "HTTP 403");
+      assert.equal(describeUploadFailure(error).retryable, false);
+    });
+  }
 
   it("reports a connection error by its code and where the attempt was", async () => {
     const port = await closedPort();
@@ -807,6 +855,43 @@ describe("uploadBuildContext", () => {
     );
   });
 
+  // Cut short, the body ends at once; stalled, it is cut off at the deadline.
+  // Either way the status the API sent decides.
+  for (const cut of [true, false]) {
+    const how = cut ? "is cut short" : "stalls";
+    const urlRequestTimeoutMs = cut ? 5000 : 300;
+
+    it(`ends the upload at an upload URL 4xx whose body ${how}`, async (t) => {
+      const api = new PipecatCloudAPI(await startPartialApi(t, 403, { cut }), "pk_test");
+      let calls = 0;
+      const next = (signal) => {
+        calls++;
+        return api.buildUploadUrl(undefined, { signal });
+      };
+      const { options } = fastOptions({ urlRequestTimeoutMs });
+
+      const started = Date.now();
+      const { error, output } = await captureOutput(() => uploadBuildContext(SMALL, next, options));
+
+      assert.equal(error?.status, 403, String(error));
+      assert.equal(error.message, "Failed to get upload URL: HTTP 403");
+      assert.equal(calls, 1);
+      assert.deepEqual(warnings(output), []);
+      assert.ok(Date.now() - started < 2000);
+    });
+
+    it(`retries an upload URL 5xx whose body ${how}, as a 5xx`, async (t) => {
+      const api = new PipecatCloudAPI(await startPartialApi(t, 503, { cut }), "pk_test");
+      const next = (signal) => api.buildUploadUrl(undefined, { signal });
+      const { options } = fastOptions({ urlRequestTimeoutMs });
+
+      const { error, output } = await captureOutput(() => uploadBuildContext(SMALL, next, options));
+
+      assert.match(String(error), /failed after 3 attempts \(last error: upload URL request failed: HTTP 503\)/);
+      assert.equal(warnings(output).length, 3);
+    });
+  }
+
   it("closes an upload URL request abandoned at the deadline, so the process can exit", async (t) => {
     // The API accepts the connection and never answers.
     const { port } = await startSilentServer(t);
@@ -854,10 +939,28 @@ describe("uploadBuildContext", () => {
       assert.match(warnings(output)[0], /upload URL request failed: HTTP 429\. Retrying in 3\.0s/);
     });
 
-    it("is retried with the usual backoff when it has no usable Retry-After", async (t) => {
+    it("is retried at the time an HTTP-date Retry-After names, when that is within the cap", async (t) => {
       const storage = await startStorage(t);
       const targets = uploadTargets(storage, ["ok"]);
-      const failures = [rateLimited(undefined), rateLimited("Wed, 21 Oct 2026 07:28:00 GMT")];
+      const failures = [rateLimited(new Date(Date.now() + 5000).toUTCString())];
+      const next = async () => {
+        if (failures.length) throw failures.shift();
+        return targets();
+      };
+      const { options, sleeps } = fastOptions();
+
+      const { error } = await captureOutput(() => uploadBuildContext(SMALL, next, options));
+
+      assert.equal(error, undefined, String(error));
+      // The date is to the second.
+      assert.equal(sleeps.length, 1);
+      assert.ok(sleeps[0] > 3000 && sleeps[0] <= 5000, String(sleeps[0]));
+    });
+
+    it("is retried with the usual backoff when it has no Retry-After, or one already past", async (t) => {
+      const storage = await startStorage(t);
+      const targets = uploadTargets(storage, ["ok"]);
+      const failures = [rateLimited(undefined), rateLimited("Wed, 21 Oct 2015 07:28:00 GMT")];
       const next = async () => {
         if (failures.length) throw failures.shift();
         return targets();
@@ -870,21 +973,30 @@ describe("uploadBuildContext", () => {
       assert.deepEqual(sleeps, [500, 1000]);
     });
 
-    it("ends the upload with the API's error when Retry-After is longer than the cap", async () => {
-      const refused = rateLimited("30");
-      let calls = 0;
-      const next = async () => {
-        calls++;
-        throw refused;
-      };
-      const { options } = fastOptions();
+    const tooLong = [
+      ["longer than the cap", () => "30"],
+      ["an HTTP-date beyond the cap", () => new Date(Date.now() + 30000).toUTCString()],
+      // It could be asking for any wait.
+      ["unreadable", () => "soon"],
+      ["not a whole number", () => "1.5"],
+    ];
+    for (const [name, header] of tooLong) {
+      it(`ends the upload with the API's error when Retry-After is ${name}`, async () => {
+        const refused = rateLimited(header());
+        let calls = 0;
+        const next = async () => {
+          calls++;
+          throw refused;
+        };
+        const { options } = fastOptions();
 
-      const { error, output } = await captureOutput(() => uploadBuildContext(SMALL, next, options));
+        const { error, output } = await captureOutput(() => uploadBuildContext(SMALL, next, options));
 
-      assert.equal(error, refused);
-      assert.equal(calls, 1);
-      assert.deepEqual(warnings(output), []);
-    });
+        assert.equal(error, refused);
+        assert.equal(calls, 1);
+        assert.deepEqual(warnings(output), []);
+      });
+    }
   });
 
   it("does not retry a 4xx from the upload URL request", async (t) => {
@@ -1051,5 +1163,25 @@ describe("backoffDelay", () => {
   it("can pick any delay down to zero (full jitter)", () => {
     assert.equal(backoffDelay(3, { ...policy, random: () => 0 }), 0);
     assert.equal(backoffDelay(2, { ...policy, random: () => 0.25 }), 500);
+  });
+});
+
+describe("parseRetryAfter", () => {
+  const now = Date.parse("Sun, 06 Nov 1994 08:49:07 GMT");
+
+  it("reads a number of seconds or an HTTP-date, in any of its forms", () => {
+    assert.equal(parseRetryAfter(undefined, now), undefined);
+    assert.equal(parseRetryAfter("0", now), 0);
+    assert.equal(parseRetryAfter(" 30 ", now), 30);
+    for (const date of ["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994"]) {
+      assert.equal(parseRetryAfter(date, now), 30, date);
+    }
+    assert.equal(parseRetryAfter("Sun, 06 Nov 1994 08:48:07 GMT", now), 0);
+  });
+
+  it("takes a header it can't read for an unbounded wait", () => {
+    for (const value of ["soon", "1.5", "-1", ""]) {
+      assert.equal(parseRetryAfter(value, now), Infinity, JSON.stringify(value));
+    }
   });
 });

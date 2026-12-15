@@ -34543,11 +34543,12 @@ class PipecatCloudAPI {
   /**
    * Parse a JSON response body, handling errors gracefully.
    * @param {import("@actions/http-client").HttpClientResponse} response
+   * @param {string} [body] - The body, when already read
    * @returns {{ statusCode: number, result: object }}
    */
-  async _parseResponse(response) {
+  async _parseResponse(response, body) {
     const statusCode = response.message.statusCode;
-    const body = await response.readBody();
+    body ??= await response.readBody();
     let result;
 
     try {
@@ -34718,7 +34719,13 @@ class PipecatCloudAPI {
     try {
       core_debug(`POST ${url}`);
       response = await client.post(url, JSON.stringify(payload));
-      ({ statusCode, result } = await this._parseResponse(response));
+      // Once an error's status is in, it decides; the body only adds a message.
+      // So a body cut short, or cut off at the deadline, still ends in an
+      // error with the status.
+      const { statusCode: status } = response.message;
+      const errorBody =
+        status < 200 || status >= 300 ? await readAvailableBody(response.message, signal) : undefined;
+      ({ statusCode, result } = await this._parseResponse(response, errorBody));
     } finally {
       signal?.removeEventListener("abort", abort);
       client.dispose();
@@ -34886,6 +34893,29 @@ class PipecatCloudAPI {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Read a response body until it ends, the connection drops, or `signal`
+ * aborts, and resolve with as much of it as arrived.
+ * @param {import("http").IncomingMessage} message
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<string>}
+ */
+function readAvailableBody(message, signal) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    const done = () => {
+      signal?.removeEventListener("abort", done);
+      resolve(Buffer.concat(chunks).toString());
+    };
+    message.on("data", (chunk) => chunks.push(chunk));
+    message.on("end", done);
+    message.on("error", done);
+    message.on("close", done);
+    if (signal?.aborted) done();
+    else signal?.addEventListener("abort", done, { once: true });
+  });
 }
 
 /**
@@ -35226,8 +35256,8 @@ const DEFAULT_BACKOFF_CAP_MS = 10 * 1000;
 
 // An attempt is abandoned once no data has moved for this long while it is
 // connecting, sending the body, or reading the response. There is no limit on
-// the total duration, so a slow upload that keeps moving is never cut off. A
-// minute is the socket timeout the AWS SDKs use by default.
+// the total duration. A minute is the socket timeout the AWS SDKs use by
+// default.
 const DEFAULT_STALL_TIMEOUT_MS = 60 * 1000;
 
 // Progress is counted when the kernel accepts the body's bytes. Once it has
@@ -35353,7 +35383,8 @@ class UploadUrlError extends Error {
  * gets no answer within `urlRequestTimeoutMs`, a 5xx, or a 429, the attempt
  * fails and is retried like any other (after at least the 429's Retry-After).
  * Any other 4xx (bad key, unknown region), or a 429 asking for a longer wait
- * than the backoff cap, is rethrown as is.
+ * than the backoff cap or with a Retry-After that can't be read, is rethrown
+ * as is.
  *
  * Log lines and errors name the failure (stall phase, HTTP status and error
  * code, or connection error code) and never include the upload URL, the
@@ -35502,7 +35533,7 @@ function describeUploadFailure(error) {
 /**
  * Classify a failed upload URL request, or return null when it must end the
  * upload as is: a 4xx other than 429, or a 429 whose Retry-After is longer
- * than the backoff cap.
+ * than the backoff cap or can't be read.
  *
  * @returns {{ label: string, retryable: true, advice: string, retryAfterMs?: number } | null}
  */
@@ -35522,35 +35553,60 @@ function describeUrlRequestFailure(error, backoffCapMs) {
   if (status === 429) {
     const retryAfterSeconds = parseRetryAfter(error.retryAfter);
     if (retryAfterSeconds === undefined) return { label, retryable: true, advice: ADVICE.busy };
-    const retryAfterMs = retryAfterSeconds * 1000;
+    const retryAfterMs = Math.ceil(retryAfterSeconds * 1000);
     if (retryAfterMs > backoffCapMs) return null;
     return { label, retryable: true, advice: ADVICE.busy, retryAfterMs };
   }
   return null;
 }
 
-/** Seconds from a Retry-After header, or undefined unless it is a whole number. */
-function parseRetryAfter(value) {
-  return typeof value === "string" && /^\d{1,9}$/.test(value.trim()) ? Number(value.trim()) : undefined;
+/**
+ * How long a Retry-After header asks to wait, in seconds, as a number of
+ * seconds or as an HTTP-date. Undefined when there is no header, and Infinity
+ * when there is one that can't be read: it could be asking for any wait.
+ */
+function parseRetryAfter(value, now = Date.now()) {
+  if (value === undefined || value === null) return undefined;
+  const text = String(value).trim();
+  if (/^\d+$/.test(text)) return Number(text);
+  // Date.parse takes almost anything that starts with a digit for a date, and
+  // every HTTP-date starts with the day's name. It is always in GMT, and its
+  // oldest form, which ends with the year, doesn't say so.
+  let date = NaN;
+  if (/^[A-Za-z]{3}/.test(text)) date = Date.parse(/\d{4}$/.test(text) ? `${text} GMT` : text);
+  if (Number.isNaN(date)) return Infinity;
+  return Math.max(0, (date - now) / 1000);
 }
 
 /**
  * Run `fn(signal)` and settle with its result, or abort `signal` and reject
  * with UrlRequestTimeoutError after `timeoutMs`. A result that arrives later
- * is dropped.
+ * is dropped, but an error with an HTTP status that `fn` rejects with on the
+ * abort is kept: the answer had begun, and its status decides.
  */
 function withDeadline(fn, timeoutMs) {
   const controller = new AbortController();
-  let timer;
-  const work = Promise.resolve().then(() => fn(controller.signal));
-  work.catch(() => {});
-  const deadline = new Promise((_, reject) => {
-    timer = setTimeout(() => {
+  return new Promise((resolve, reject) => {
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
       controller.abort();
-      reject(new UrlRequestTimeoutError(timeoutMs));
+      // After whatever `fn` settles with on the abort itself.
+      setImmediate(() => reject(new UrlRequestTimeoutError(timeoutMs)));
     }, timeoutMs);
+    Promise.resolve()
+      .then(() => fn(controller.signal))
+      .then(
+        (result) => {
+          clearTimeout(timer);
+          if (!timedOut) resolve(result);
+        },
+        (error) => {
+          clearTimeout(timer);
+          if (!timedOut || error?.status !== undefined) reject(error);
+        }
+      );
   });
-  return Promise.race([work, deadline]).finally(() => clearTimeout(timer));
 }
 
 function safeName(error) {
