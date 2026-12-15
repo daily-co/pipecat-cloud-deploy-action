@@ -88,6 +88,12 @@ If you already have a build ID from a previous run or the `pcc` CLI:
 
 > **No Docker or registry required:** Cloud builds run entirely in Pipecat Cloud infrastructure. You don't need Docker installed on the runner, registry credentials, or `packages: write` permissions.
 
+**Build context upload.** The upload makes up to 3 attempts, each with a new upload URL. Each failed attempt is logged as a warning that says what failed.
+
+- **Stalls:** an attempt is abandoned when no data moves for 60 seconds, or when no response arrives within 2 minutes of the last byte leaving the runner. There is no limit on the total upload time.
+- **Retried:** stalls, connection errors, server errors (5xx) and throttling. Also retried: an upload URL request that gets no answer within 30 seconds, a server error, or a rate limit that asks to wait 10 seconds or less.
+- **Not retried:** a rejected upload, such as an access error or a context that is too large, and any other refused upload URL request. A rejection that arrives while a large context is still being sent can show up as a connection error, and is then retried.
+
 ### Pre-built Image (optional)
 
 | Input               | Description                                                                         |

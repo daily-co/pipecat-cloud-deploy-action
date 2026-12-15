@@ -77,7 +77,6 @@ const DEFAULT_EXCLUSIONS = new Set([
 ]);
 
 const MAX_CONTEXT_SIZE = 500 * 1024 * 1024; // 500 MB
-const UPLOAD_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 
 /**
  * Compare two strings by Unicode code point order (not locale-dependent).
@@ -276,42 +275,6 @@ async function createDeterministicTarball(contextDir, dockerfilePath) {
 }
 
 /**
- * Upload tarball to S3 using a presigned POST URL.
- *
- * @param {Buffer} tarball - Compressed tarball
- * @param {string} uploadUrl - Presigned S3 URL
- * @param {object} uploadFields - Fields for multipart form upload
- * @returns {Promise<void>}
- */
-async function uploadToS3(tarball, uploadUrl, uploadFields) {
-  const formData = new FormData();
-
-  // Add all presigned fields first (order matters for S3)
-  for (const [key, value] of Object.entries(uploadFields)) {
-    formData.append(key, value);
-  }
-
-  // Add Content-Type field if not already present
-  if (!uploadFields["Content-Type"]) {
-    formData.append("Content-Type", "application/gzip");
-  }
-
-  // Add file last (must be named "file" for S3 presigned POST)
-  formData.append("file", new Blob([tarball], { type: "application/gzip" }), "context.tar.gz");
-
-  const response = await fetch(uploadUrl, {
-    method: "POST",
-    body: formData,
-    signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
-  });
-
-  if (!response.ok && response.status !== 204) {
-    const body = await response.text();
-    throw new Error(`Upload failed: HTTP ${response.status} - ${body}`);
-  }
-}
-
-/**
  * Format byte size as human-readable string.
  */
 function formatSize(bytes) {
@@ -322,7 +285,6 @@ function formatSize(bytes) {
 
 export {
   createDeterministicTarball,
-  uploadToS3,
   formatSize,
   DEFAULT_EXCLUSIONS,
   SECURITY_EXCLUSIONS,

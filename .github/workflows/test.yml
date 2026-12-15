@@ -10,15 +10,20 @@ permissions:
 
 jobs:
   test:
-    name: Build and test
+    name: Build and test (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 20 matches action.yml (runs.using); GitHub-hosted runners run
+        # JavaScript actions on Node 24.
+        node: ["20", "24"]
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          # Match the runtime in action.yml (runs.using).
-          node-version: "20"
+          node-version: ${{ matrix.node }}
           cache: npm
 
       - name: Install dependencies
@@ -31,7 +36,9 @@ jobs:
       - name: Test
         run: npm test
 
+      # One runtime builds the dist/ that is committed.
       - name: Check dist is up to date
+        if: matrix.node == '20'
         run: |
           if [ -n "$(git status --porcelain dist)" ]; then
             echo "::error::dist/ does not match the source and lockfile. Run 'npm ci && npm run build' and commit the result."

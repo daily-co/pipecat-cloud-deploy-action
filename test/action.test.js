@@ -296,6 +296,157 @@ describe("action (dist/index.js)", { concurrency: true }, () => {
     assert.ok(!server.requests.some((r) => r.path.startsWith("/v1/agents")));
   });
 
+  describe("build context upload failures", { concurrency: true }, () => {
+    // Values the action must never print.
+    const SECRET_POLICY = "c2VjcmV0LXBvbGljeQ==";
+    const storageError = (code) =>
+      `<Error><Code>${code}</Code><Message>secret-message</Message>` +
+      `<BucketName>internal-bucket</BucketName><RequestId>SECRETREQ</RequestId></Error>`;
+
+    /**
+     * Mock API for a cloud build whose storage upload answers with
+     * `storageReply(attempt)`. Each upload URL request issues a new URL.
+     */
+    async function cloudBuildApi(t, storageReply, uploadUrlReply = () => undefined) {
+      const state = { uploadUrlCalls: 0 };
+      const server = await mockApi(t, (req) => {
+        if (req.method === "GET" && req.path === "/v1/builds") {
+          return { status: 200, json: { builds: [] } };
+        }
+        if (req.path === "/v1/builds/upload-url") {
+          state.uploadUrlCalls++;
+          const n = state.uploadUrlCalls;
+          const override = uploadUrlReply(n);
+          if (override) return override;
+          return {
+            status: 200,
+            json: {
+              uploadId: `up_${n}`,
+              uploadUrl: `${server.url}/storage/${n}?X-Amz-Signature=querysecret`,
+              uploadFields: { key: `ctx/up_${n}`, policy: SECRET_POLICY },
+            },
+          };
+        }
+        if (req.path.startsWith("/storage/")) {
+          return storageReply(Number(req.path.split("/")[2]));
+        }
+        if (req.method === "POST" && req.path === "/v1/builds") {
+          // A server-side cache hit skips build status polling.
+          return { status: 200, json: { build: { id: "build_1" }, cached: true } };
+        }
+        if (req.method === "GET" && req.path === "/v1/agents/my-agent") {
+          return { status: 404, json: {} };
+        }
+        if (req.method === "POST" && req.path === "/v1/agents") {
+          return { status: 200, json: {} };
+        }
+      });
+      const context = tmpDir();
+      fs.writeFileSync(path.join(context, "Dockerfile"), "FROM scratch\n");
+      const result = await runAction({ ...base(server), "cloud-build": "true", "build-context": context });
+      return { server, state, result };
+    }
+
+    function assertNoSecrets(stdout) {
+      for (const value of [SECRET_POLICY, "secret-message", "internal-bucket", "SECRETREQ", "querysecret", "/storage/"]) {
+        assert.ok(!stdout.includes(value), `output contains ${value}`);
+      }
+    }
+
+    it("retries with a new upload URL and builds from the upload that succeeded", async (t) => {
+      const { server, state, result } = await cloudBuildApi(t, (attempt) =>
+        attempt === 1 ? { status: 503, text: storageError("SlowDown") } : { status: 204 }
+      );
+
+      assert.equal(result.exitCode, 0, result.stdout);
+      assert.equal(state.uploadUrlCalls, 2);
+      const create = server.requests.find((r) => r.method === "POST" && r.path === "/v1/builds");
+      assert.equal(jsonBody(create).uploadId, "up_2");
+      assert.match(
+        result.stdout,
+        /::warning::Build context upload attempt 1 of 3 failed after \d+\.\ds: HTTP 503 SlowDown\. Retrying in \d+\.\ds with a new upload URL\./
+      );
+      assertNoSecrets(result.stdout);
+    });
+
+    it("fails the step after the last attempt fails", async (t) => {
+      const { server, state, result } = await cloudBuildApi(t, () => ({
+        status: 500,
+        text: storageError("InternalError"),
+      }));
+
+      assert.equal(result.exitCode, 1);
+      assert.equal(state.uploadUrlCalls, 3);
+      assert.equal(result.stdout.match(/::warning::Build context upload attempt/g).length, 3);
+      assert.match(
+        result.stdout,
+        /::error::Build context upload failed after 3 attempts \(last error: HTTP 500 InternalError\)\. The service is busy or briefly unavailable; wait a minute and re-run the job\./
+      );
+      assert.ok(!server.requests.some((r) => r.method === "POST" && r.path === "/v1/builds"));
+      assert.ok(!server.requests.some((r) => r.path.startsWith("/v1/agents")));
+      assertNoSecrets(result.stdout);
+    });
+
+    it("retries when the upload URL request fails with a 5xx", async (t) => {
+      const { server, state, result } = await cloudBuildApi(
+        t,
+        () => ({ status: 204 }),
+        (n) => (n === 1 ? { status: 502, json: { error: "bad gateway" } } : undefined)
+      );
+
+      assert.equal(result.exitCode, 0, result.stdout);
+      assert.equal(state.uploadUrlCalls, 2);
+      const create = server.requests.find((r) => r.method === "POST" && r.path === "/v1/builds");
+      assert.equal(jsonBody(create).uploadId, "up_2");
+      assert.match(
+        result.stdout,
+        /::warning::Build context upload attempt 1 of 3 failed after \d+\.\ds: upload URL request failed: HTTP 502\. Retrying/
+      );
+    });
+
+    it("waits out a 429's Retry-After on the upload URL request, then retries", async (t) => {
+      const { state, result } = await cloudBuildApi(
+        t,
+        () => ({ status: 204 }),
+        (n) => (n === 1 ? { status: 429, json: { error: "rate limited" }, headers: { "Retry-After": "1" } } : undefined)
+      );
+
+      assert.equal(result.exitCode, 0, result.stdout);
+      assert.equal(state.uploadUrlCalls, 2);
+      assert.match(
+        result.stdout,
+        /::warning::Build context upload attempt 1 of 3 failed after \d+\.\ds: upload URL request failed: HTTP 429\. Retrying in 1\.0s/
+      );
+    });
+
+    it("stops when the upload URL request is refused with a 4xx", async (t) => {
+      const { state, result } = await cloudBuildApi(
+        t,
+        () => ({ status: 204 }),
+        () => ({ status: 400, json: { error: "invalid region" } })
+      );
+
+      assert.equal(result.exitCode, 1);
+      assert.equal(state.uploadUrlCalls, 1);
+      assert.match(result.stdout, /::error::Failed to get upload URL: invalid region/);
+    });
+
+    it("does not retry an upload that storage rejects", async (t) => {
+      const { state, result } = await cloudBuildApi(t, () => ({
+        status: 403,
+        text: storageError("AccessDenied"),
+      }));
+
+      assert.equal(result.exitCode, 1);
+      assert.equal(state.uploadUrlCalls, 1);
+      assert.match(
+        result.stdout,
+        /::error::Build context upload failed: HTTP 403 AccessDenied\. Re-run the job\. If it fails the same way, contact support\./
+      );
+      assertNoSecrets(result.stdout);
+    });
+  });
+
   it("waits for the deployment to become ready", async (t) => {
     const server = await mockApi(t, (req) => {
       if (req.method === "POST") return { status: 200, json: {} };

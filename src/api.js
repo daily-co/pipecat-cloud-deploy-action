@@ -4,6 +4,10 @@
 import * as core from "@actions/core";
 import { HttpClient } from "@actions/http-client";
 
+// The upload URL request is part of an upload attempt, so a connection that
+// goes quiet ends it after this long rather than the client's default 3 min.
+const UPLOAD_URL_SOCKET_TIMEOUT_MS = 30 * 1000;
+
 class PipecatCloudAPI {
   /**
    * @param {string} apiUrl - Base API URL (e.g. https://api.pipecat.daily.co)
@@ -12,22 +16,22 @@ class PipecatCloudAPI {
   constructor(apiUrl, apiKey) {
     this.apiUrl = apiUrl.replace(/\/+$/, "");
     this.apiKey = apiKey;
-    this.client = new HttpClient("pipecat-cloud-deploy-action", [], {
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-    });
+    this.headers = {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    };
+    this.client = new HttpClient("pipecat-cloud-deploy-action", [], { headers: this.headers });
   }
 
   /**
    * Parse a JSON response body, handling errors gracefully.
    * @param {import("@actions/http-client").HttpClientResponse} response
+   * @param {string} [body] - The body, when already read
    * @returns {{ statusCode: number, result: object }}
    */
-  async _parseResponse(response) {
+  async _parseResponse(response, body) {
     const statusCode = response.message.statusCode;
-    const body = await response.readBody();
+    body ??= await response.readBody();
     let result;
 
     try {
@@ -171,21 +175,52 @@ class PipecatCloudAPI {
   /**
    * Get a presigned URL for uploading build context.
    * @param {string} [region] - Target region for the build
+   * @param {object} [options]
+   * @param {AbortSignal} [options.signal] - Aborting closes the request's
+   *   connection, even one still connecting, so it can't keep the process alive
    * @returns {{ uploadId: string, uploadUrl: string, uploadFields: object, expiresAt: string }}
+   * @throws {Error} With `status` set to the HTTP status, and `retryAfter` to
+   *   the Retry-After header as sent, when the API answered with an error; a
+   *   network error (no answer) has no `status`.
    */
-  async buildUploadUrl(region) {
+  async buildUploadUrl(region, { signal } = {}) {
     const url = `${this.apiUrl}/v1/builds/upload-url`;
     const payload = {};
     if (region) payload.region = region;
 
-    core.debug(`POST ${url}`);
-    const response = await this.client.post(url, JSON.stringify(payload));
-    const { statusCode, result } = await this._parseResponse(response);
+    // A client of its own, so disposing it closes only this request.
+    const client = new HttpClient("pipecat-cloud-deploy-action", [], {
+      headers: this.headers,
+      socketTimeout: UPLOAD_URL_SOCKET_TIMEOUT_MS,
+    });
+    const abort = () => client.dispose();
+    signal?.addEventListener("abort", abort, { once: true });
+
+    let statusCode;
+    let result;
+    let response;
+    try {
+      core.debug(`POST ${url}`);
+      response = await client.post(url, JSON.stringify(payload));
+      // Once an error's status is in, it decides; the body only adds a message.
+      // So a body cut short, or cut off at the deadline, still ends in an
+      // error with the status.
+      const { statusCode: status } = response.message;
+      const errorBody =
+        status < 200 || status >= 300 ? await readAvailableBody(response.message, signal) : undefined;
+      ({ statusCode, result } = await this._parseResponse(response, errorBody));
+    } finally {
+      signal?.removeEventListener("abort", abort);
+      client.dispose();
+    }
 
     if (statusCode < 200 || statusCode >= 300) {
-      throw new Error(
+      const error = new Error(
         `Failed to get upload URL: ${this._errorMessage(result, statusCode)}`
       );
+      error.status = statusCode;
+      error.retryAfter = response.message.headers["retry-after"];
+      throw error;
     }
 
     return result;
@@ -341,6 +376,29 @@ class PipecatCloudAPI {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Read a response body until it ends, the connection drops, or `signal`
+ * aborts, and resolve with as much of it as arrived.
+ * @param {import("http").IncomingMessage} message
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<string>}
+ */
+function readAvailableBody(message, signal) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    const done = () => {
+      signal?.removeEventListener("abort", done);
+      resolve(Buffer.concat(chunks).toString());
+    };
+    message.on("data", (chunk) => chunks.push(chunk));
+    message.on("end", done);
+    message.on("error", done);
+    message.on("close", done);
+    if (signal?.aborted) done();
+    else signal?.addEventListener("abort", done, { once: true });
+  });
 }
 
 /**

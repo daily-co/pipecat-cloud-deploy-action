@@ -7,7 +7,8 @@ import http from "http";
  * Start a local HTTP server that stands in for the Pipecat Cloud API (and S3).
  *
  * `handler(req)` receives `{ method, path, query, headers, body }` and returns
- * `{ status, json }` or `{ status, text }`. Every request is recorded in
+ * `{ status, json }` or `{ status, text }`, optionally with response
+ * `headers`. Every request is recorded in
  * `server.requests` so tests can assert on what the action sent.
  */
 export async function startMockServer(handler) {
@@ -36,10 +37,10 @@ export async function startMockServer(handler) {
     }
 
     if (reply.json !== undefined) {
-      res.writeHead(reply.status, { "Content-Type": "application/json" });
+      res.writeHead(reply.status, { "Content-Type": "application/json", ...reply.headers });
       res.end(JSON.stringify(reply.json));
     } else {
-      res.writeHead(reply.status);
+      res.writeHead(reply.status, reply.headers);
       res.end(reply.text ?? "");
     }
   });
