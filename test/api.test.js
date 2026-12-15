@@ -133,6 +133,17 @@ describe("PipecatCloudAPI", () => {
       assert.deepEqual(jsonBody(server.requests[1]), {});
     });
 
+    it("buildUploadUrl puts the HTTP status and Retry-After on its error", async () => {
+      handler = () => ({ status: 429, json: { error: "slow down" }, headers: { "Retry-After": "3" } });
+
+      const error = await api.buildUploadUrl().catch((e) => e);
+
+      assert.equal(error.message, "Failed to get upload URL: slow down");
+      assert.equal(error.status, 429);
+      assert.equal(error.retryAfter, "3");
+      assert.equal(server.requests[0].headers.authorization, "Bearer pk_test_123");
+    });
+
     it("buildCreate defaults dockerfilePath to Dockerfile", async () => {
       handler = () => ({ status: 200, json: { build: { id: "b1" } } });
 

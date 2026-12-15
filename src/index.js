@@ -3,7 +3,8 @@
 
 import * as core from "@actions/core";
 import { PipecatCloudAPI, removeEmptyValues } from "./api.js";
-import { createDeterministicTarball, uploadToS3, formatSize } from "./build.js";
+import { createDeterministicTarball } from "./build.js";
+import { uploadBuildContext } from "./upload.js";
 
 async function run() {
   try {
@@ -94,17 +95,11 @@ async function run() {
         }
 
         if (!buildId) {
-          // Get presigned upload URL
-          core.info("Requesting upload URL...");
-          const uploadData = await api.buildUploadUrl(region);
-
-          // Upload context to S3
-          core.info(`Uploading build context (${formatSize(buildCtx.tarball.length)})...`);
-          await uploadToS3(
-            buildCtx.tarball,
-            uploadData.uploadUrl,
-            uploadData.uploadFields
-          );
+          // Upload the context; each attempt gets a new presigned upload URL.
+          const uploadData = await uploadBuildContext(buildCtx.tarball, (signal) => {
+            core.info("Requesting upload URL...");
+            return api.buildUploadUrl(region, { signal });
+          });
           core.info("Upload complete");
 
           // Create build

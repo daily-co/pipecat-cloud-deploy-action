@@ -9,8 +9,7 @@ import path from "path";
 import crypto from "crypto";
 import zlib from "zlib";
 import tar from "tar-stream";
-import { createDeterministicTarball, uploadToS3, formatSize } from "../src/build.js";
-import { startMockServer } from "./helpers/mock-server.js";
+import { createDeterministicTarball, formatSize } from "../src/build.js";
 
 const tmpDirs = [];
 after(() => {
@@ -169,61 +168,6 @@ describe("createDeterministicTarball", () => {
       /Context directory not found/
     );
     await assert.rejects(createDeterministicTarball(dir, "Dockerfile"), /Dockerfile not found/);
-  });
-});
-
-describe("uploadToS3", () => {
-  it("POSTs presigned fields first and the file last as multipart form data", async () => {
-    const server = await startMockServer(() => ({ status: 204 }));
-    try {
-      const tarball = Buffer.from("fake tarball bytes");
-
-      await uploadToS3(tarball, `${server.url}/bucket`, { key: "uploads/abc", policy: "p" });
-
-      assert.equal(server.requests.length, 1);
-      const req = server.requests[0];
-      assert.equal(req.method, "POST");
-      assert.equal(req.path, "/bucket");
-
-      const form = await new Response(req.body, {
-        headers: { "content-type": req.headers["content-type"] },
-      }).formData();
-      assert.deepEqual([...form.keys()], ["key", "policy", "Content-Type", "file"]);
-      assert.equal(form.get("key"), "uploads/abc");
-      assert.equal(form.get("Content-Type"), "application/gzip");
-      const file = form.get("file");
-      assert.equal(file.name, "context.tar.gz");
-      assert.ok(Buffer.from(await file.arrayBuffer()).equals(tarball));
-    } finally {
-      await server.close();
-    }
-  });
-
-  it("does not duplicate a presigned Content-Type field", async () => {
-    const server = await startMockServer(() => ({ status: 200, text: "" }));
-    try {
-      await uploadToS3(Buffer.from("x"), server.url, { "Content-Type": "application/x-gzip" });
-
-      const req = server.requests[0];
-      const form = await new Response(req.body, {
-        headers: { "content-type": req.headers["content-type"] },
-      }).formData();
-      assert.deepEqual(form.getAll("Content-Type"), ["application/x-gzip"]);
-    } finally {
-      await server.close();
-    }
-  });
-
-  it("throws with the response body on failure", async () => {
-    const server = await startMockServer(() => ({ status: 403, text: "AccessDenied" }));
-    try {
-      await assert.rejects(
-        uploadToS3(Buffer.from("x"), server.url, {}),
-        /Upload failed: HTTP 403 - AccessDenied/
-      );
-    } finally {
-      await server.close();
-    }
   });
 });
 
