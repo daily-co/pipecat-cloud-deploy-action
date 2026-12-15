@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.1.6](https://github.com/daily-co/pipecat-cloud-deploy-action/compare/v2.1.5...v2.1.6) (2026-12-15)
+
+
+### Bug Fixes
+
+* retry build context uploads that stall or fail with a transient error ([#27](https://github.com/daily-co/pipecat-cloud-deploy-action/issues/27)) ([7b6bbd3](https://github.com/daily-co/pipecat-cloud-deploy-action/commit/7b6bbd379a996babf70de874330a68f1f817675c))
+
 ## [2.1.5](https://github.com/daily-co/pipecat-cloud-deploy-action/compare/v2.1.4...v2.1.5) (2026-10-27)
 
 
